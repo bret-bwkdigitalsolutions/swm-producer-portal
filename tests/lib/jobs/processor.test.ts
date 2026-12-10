@@ -1685,78 +1685,83 @@ describe("processJob", () => {
     expect(encodeOrder).toBeLessThan(attachOrder);
   });
 
-  it("cross-posts a missing network episode before retrying a deferred video encode", async () => {
-    const job = makeJob({
-      metadata: {
-        description: "A test episode",
-        gcsAudioPath: "uploads/2026/03/video.mp3",
-        transcript: "already transcribed",
-        transistorVideo: {
-          status: "pending",
-          reason: "Re-encoding to an H.264 1080p AAC MP4 under 5 GB.",
-          at: "2026-12-10T00:00:00.000Z",
-          method: "encode",
+  it.each([
+    {
+      name: "the video switch is off",
+      isPremium: false,
+      showMeta: null as Record<string, unknown> | null,
+      ownKey: false,
+    },
+    {
+      name: "the episode is premium",
+      isPremium: true,
+      showMeta: { transistorVideoEnabled: true, transistorPrivateShowId: "private-9" },
+      ownKey: false,
+    },
+    {
+      name: "the show has its own Transistor key",
+      isPremium: false,
+      showMeta: null as Record<string, unknown> | null,
+      ownKey: true,
+    },
+    {
+      name: "video is on and a video retry is queued",
+      isPremium: false,
+      showMeta: { transistorVideoEnabled: true },
+      ownKey: false,
+    },
+  ])(
+    "does not cross-post a completed episode when $name",
+    async ({ isPremium, showMeta, ownKey }) => {
+      const job = makeJob({
+        isPremium,
+        metadata: {
+          description: "A test episode",
+          gcsAudioPath: "uploads/2026/03/video.mp3",
+          transcript: "already transcribed",
+          transistorVideo: {
+            status: "pending",
+            reason: "Re-encoding.",
+            at: "2026-12-10T00:00:00.000Z",
+          },
         },
-      },
-      platforms: [
-        {
-          id: "plat-yt",
-          platform: "youtube",
-          status: "completed",
-          externalId: "yt-abc",
-          externalUrl: "https://youtube.com/watch?v=yt-abc",
-        },
-        {
-          id: "plat-tr",
-          platform: "transistor",
-          status: "completed",
-          externalId: "ep-9",
-          externalUrl: "https://share.transistor.fm/s/ep-9",
-        },
-        { id: "plat-web", platform: "website", status: "failed" },
-      ],
-    });
-    mockFindUnique.mockResolvedValue(job);
-    mockShowMetadataFindUnique.mockResolvedValue({ transistorVideoEnabled: true });
-    mockShowPlatformLinkFindUnique.mockResolvedValue({ url: "555" });
-    mockPrepareTransistorVideoFile.mockResolvedValue({
-      videoFileUrl: "https://storage.example/encoded.mp4?sig=3",
-      record: {
-        status: "ready",
-        reason: "Re-encoded.",
-        at: "2026-12-10T02:00:00.000Z",
-        method: "encode",
-      },
-    });
-    mockUploadToTransistor.mockResolvedValue({
-      episodeId: "net-1",
-      episodeUrl: "https://share.transistor.fm/s/net-1",
-    });
-    mockPublishToWordPress.mockResolvedValue({
-      postId: 901,
-      postUrl: "https://example.com/episode/retry",
-    });
+        platforms: [
+          {
+            id: "plat-yt",
+            platform: "youtube",
+            status: "completed",
+            externalId: "yt-abc",
+            externalUrl: "https://youtube.com/watch?v=yt-abc",
+          },
+          {
+            id: "plat-tr",
+            platform: "transistor",
+            status: "completed",
+            externalId: "ep-9",
+            externalUrl: "https://share.transistor.fm/s/ep-9",
+          },
+          { id: "plat-web", platform: "website", status: "failed" },
+        ],
+      });
+      mockFindUnique.mockResolvedValue(job);
+      mockShowMetadataFindUnique.mockResolvedValue(showMeta);
+      mockShowPlatformLinkFindUnique.mockResolvedValue({ url: "555" });
+      if (ownKey) {
+        mockPlatformCredentialFindUnique.mockResolvedValue({ apiKey: "show-key" });
+      }
+      mockPublishToWordPress.mockResolvedValue({
+        postId: 901,
+        postUrl: "https://example.com/episode/retry",
+      });
 
-    const result = await processJob("job-1");
+      const result = await processJob("job-1");
 
-    expect(result.platformResults.find((r) => r.platform === "website")?.status).toBe(
-      "completed"
-    );
-    expect(mockUploadToTransistor).toHaveBeenCalledTimes(1);
-    expect(mockUploadToTransistor).toHaveBeenCalledWith(
-      expect.objectContaining({ wpShowId: 0, gcsAudioPath: "uploads/2026/03/video.mp3" })
-    );
-    expect(mockAttachTransistorEpisodeVideo).toHaveBeenCalledWith(
-      expect.objectContaining({ episodeId: "ep-9" })
-    );
-    const encodeOrder = mockPrepareTransistorVideoFile.mock.invocationCallOrder[0];
-    const attachOrder = mockAttachTransistorEpisodeVideo.mock.invocationCallOrder[0];
-    const websiteOrder = mockPublishToWordPress.mock.invocationCallOrder[0];
-    const networkOrder = mockUploadToTransistor.mock.invocationCallOrder[0];
-    expect(networkOrder).toBeLessThan(encodeOrder);
-    expect(websiteOrder).toBeLessThan(encodeOrder);
-    expect(encodeOrder).toBeLessThan(attachOrder);
-  });
+      expect(result.platformResults.find((r) => r.platform === "website")?.status).toBe(
+        "completed"
+      );
+      expect(mockUploadToTransistor).not.toHaveBeenCalled();
+    }
+  );
 
   it("reattaches video to the existing episode instead of creating another", async () => {
     const job = makeJob({

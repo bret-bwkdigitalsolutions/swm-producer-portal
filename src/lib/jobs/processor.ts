@@ -824,15 +824,6 @@ async function processJobInner(
       transistorWebsiteTargets.push({ episodeId, credentialWpShowId });
     }
   };
-  const audioPathForNetworkCrossPost = (): string | null => {
-    if (gcsAudioPath) return gcsAudioPath;
-    const stored =
-      typeof updatedMetadata.gcsAudioPath === "string" ? updatedMetadata.gcsAudioPath : "";
-    if (!stored) return null;
-    if (sourceUrl || !effectiveGcsPath) return stored;
-    return stored === derivedGcsAudioPath(effectiveGcsPath) ? stored : null;
-  };
-
   const crossPostNetworkTransistor = async (audioPath: string) => {
     if (isPremium || ogEpisode) return;
     if (typeof updatedMetadata.networkTransistorEpisodeId === "string") return;
@@ -948,17 +939,6 @@ async function processJobInner(
     const networkEpisodeId = updatedMetadata.networkTransistorEpisodeId;
     if (typeof networkEpisodeId === "string") {
       rememberTransistorEpisode(networkEpisodeId, 0);
-    } else {
-      // A previous run can finish the show episode and die before the
-      // Sunset Lounge copy. Do that copy now, before any video re-encode.
-      const networkAudio = audioPathForNetworkCrossPost();
-      if (networkAudio) {
-        await crossPostNetworkTransistor(networkAudio);
-      } else if (!isPremium && !ogEpisode) {
-        console.error(
-          "[processor] Skipping network Transistor cross-post; the audio file is not recorded"
-        );
-      }
     }
     if (
       shouldRetryTransistorVideo(updatedMetadata) &&
