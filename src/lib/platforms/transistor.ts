@@ -6,6 +6,7 @@ import {
 import { generateSignedDownloadUrl } from "@/lib/gcs";
 import { prepareTransistorImageUrl } from "@/lib/image";
 import { uploadFromRemote } from "@/lib/platforms/bounded-upload";
+import { episodeHasAttachedVideo } from "@/lib/platforms/transistor-video";
 
 const BASE_URL = "https://api.transistor.fm/v1";
 
@@ -66,6 +67,19 @@ export interface TransistorUploadParams {
   author?: string;
   transcript?: string;
   youtubeVideoUrl?: string;
+  /**
+   * Where a YouTube watch URL is written.
+   * `video_url` matches today's episodes. `youtube_url` is Transistor's
+   * embed field, used when this show also sends a real video file so a
+   * watch URL is not stored as the video file.
+   */
+  placeYoutubeUrlIn?: "video_url" | "youtube_url";
+  /**
+   * Signed URL of an mp4 or mov already within the 5 GB API limit.
+   * Patched onto the episode after it exists and before publish. A failure
+   * here does not fail audio creation or publish.
+   */
+  videoFileUrl?: string;
   explicit?: boolean;
   isDraft?: boolean;
   scheduledAt?: string; // ISO 8601 date — if set, episode is scheduled for future publish
@@ -77,6 +91,8 @@ export interface TransistorUploadParams {
 export interface TransistorUploadResult {
   episodeId: string;
   episodeUrl: string;
+  /** Present only when `videoFileUrl` was offered. */
+  videoAttachment?: { ok: true } | { ok: false; error: string };
 }
 
 /**
@@ -90,6 +106,7 @@ export async function uploadToTransistor(
     gcsAudioPath, chapters, tags, thumbnailGcsPath, author,
     transcript, youtubeVideoUrl, explicit: isExplicit, isDraft, scheduledAt,
   } = params;
+  const placeYoutubeUrlIn = params.placeYoutubeUrlIn ?? "video_url";
   const onProgress = params.onProgress;
 
   const apiKey = await getTransistorApiKey(wpShowId);
@@ -184,7 +201,9 @@ export async function uploadToTransistor(
   if (seasonNumber) episodeData.season = seasonNumber;
   if (episodeNumber) episodeData.number = episodeNumber;
   if (transcript) episodeData.transcript_text = transcript.replace(/\n/g, "<br>");
-  if (youtubeVideoUrl) episodeData.video_url = youtubeVideoUrl;
+  // The video file is patched after create, never on this body. A create
+  // that Transistor rejects because of video_url would lose the audio episode.
+  if (youtubeVideoUrl) episodeData[placeYoutubeUrlIn] = youtubeVideoUrl;
   if (isExplicit !== undefined) episodeData.explicit = isExplicit;
 
   // Episode artwork — crop to square (Transistor requires 1:1 aspect ratio,
@@ -225,6 +244,30 @@ export async function uploadToTransistor(
 
   if (!episodeId) {
     throw new Error("Transistor did not return an episode ID.");
+  }
+
+  // Attach the video file before publish. Transistor sends a video episode
+  // to Spotify at publish time when Spotify video is on; a file added later
+  // can stay audio-only there until someone clicks Publish Video. A failed
+  // attach must not stop the audio publish below, and must not create a
+  // second episode.
+  let videoAttachment: TransistorUploadResult["videoAttachment"];
+  if (params.videoFileUrl) {
+    try {
+      await attachTransistorEpisodeVideo({
+        wpShowId,
+        episodeId: String(episodeId),
+        videoFileUrl: params.videoFileUrl,
+        apiKey,
+      });
+      videoAttachment = { ok: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Transistor video attach failed";
+      console.error(
+        `[transistor] Video was not attached to episode ${episodeId}; audio will still publish: ${message}`
+      );
+      videoAttachment = { ok: false, error: message };
+    }
   }
 
   // 4. Publish or schedule the episode (Transistor creates as draft by default)
@@ -281,7 +324,71 @@ export async function uploadToTransistor(
 
   console.log(`[transistor] Episode ${statusLabel}: ${shareUrl}`);
 
-  return { episodeId: String(episodeId), episodeUrl: shareUrl };
+  return {
+    episodeId: String(episodeId),
+    episodeUrl: shareUrl,
+    ...(videoAttachment ? { videoAttachment } : {}),
+  };
+}
+
+/**
+ * Point an existing episode at a video file via episode[video_url].
+ *
+ * Reads the episode first. A YouTube or Vimeo page in video_url does not
+ * count: that field is the video file. An episode that already has a file,
+ * an HLS manifest, or video_processing in flight is left alone so a retry
+ * does not upload the video a second time.
+ */
+export async function attachTransistorEpisodeVideo(params: {
+  wpShowId: number;
+  episodeId: string;
+  videoFileUrl: string;
+  apiKey?: string;
+}): Promise<"attached" | "already-present"> {
+  const { wpShowId, episodeId, videoFileUrl } = params;
+  const apiKey = params.apiKey ?? (await getTransistorApiKey(wpShowId));
+  if (!apiKey) {
+    throw new Error(
+      `No Transistor API key found for show ${wpShowId}. Cannot attach episode video.`
+    );
+  }
+
+  const existing = await fetch(`${BASE_URL}/episodes/${episodeId}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (existing.ok) {
+    const body = await existing.json().catch(() => null);
+    const attributes = body?.data?.attributes;
+    if (episodeHasAttachedVideo(attributes)) {
+      console.log(
+        `[transistor] Episode ${episodeId} already has a video file; not attaching again.`
+      );
+      return "already-present";
+    }
+  } else {
+    console.warn(
+      `[transistor] Could not read episode ${episodeId} before attaching video (${existing.status}); trying the update.`
+    );
+  }
+
+  const res = await fetch(`${BASE_URL}/episodes/${episodeId}`, {
+    method: "PATCH",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ episode: { video_url: videoFileUrl } }),
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(
+      `Transistor video_url update failed (${res.status}) for episode ${episodeId}: ${body.slice(0, 300)}`
+    );
+  }
+
+  console.log(`[transistor] Episode ${episodeId} video file attached`);
+  return "attached";
 }
 
 /**

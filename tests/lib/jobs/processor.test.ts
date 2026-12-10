@@ -61,6 +61,8 @@ vi.mock("@/lib/db", () => {
 const mockUploadToYouTube = vi.fn();
 const mockAddToPlaylist = vi.fn();
 const mockUploadToTransistor = vi.fn();
+const mockAttachTransistorEpisodeVideo = vi.fn();
+const mockPrepareTransistorVideoFile = vi.fn();
 const mockPublishToWordPress = vi.fn();
 const mockFindEpisodeByTitleOrSlug = vi.fn();
 const mockGetShow = vi.fn();
@@ -79,6 +81,13 @@ vi.mock("@/lib/platforms/youtube", () => ({
 vi.mock("@/lib/platforms/transistor", () => ({
   uploadToTransistor: (...args: unknown[]) => mockUploadToTransistor(...args),
   setTransistorEpisodeWebsite: vi.fn().mockResolvedValue(undefined),
+  attachTransistorEpisodeVideo: (...args: unknown[]) =>
+    mockAttachTransistorEpisodeVideo(...args),
+}));
+
+vi.mock("@/lib/jobs/transistor-video-file", () => ({
+  prepareTransistorVideoFile: (...args: unknown[]) =>
+    mockPrepareTransistorVideoFile(...args),
 }));
 
 vi.mock("@/lib/platforms/wordpress", () => ({
@@ -214,6 +223,14 @@ describe("processJob", () => {
     mockFindEpisodeByTitleOrSlug.mockResolvedValue(null);
     mockGetShow.mockResolvedValue({ title: { rendered: "Test Show" } });
     mockShowMetadataFindUnique.mockResolvedValue(null);
+    mockAttachTransistorEpisodeVideo.mockResolvedValue("attached");
+    mockPrepareTransistorVideoFile.mockResolvedValue({
+      record: {
+        status: "skipped",
+        reason: "not used",
+        at: "2026-01-01T00:00:00.000Z",
+      },
+    });
     mockPlatformCredentialFindUnique.mockResolvedValue(null);
     mockShowPlatformLinkFindUnique.mockResolvedValue(null);
     mockQueryRaw.mockResolvedValue([{ metadata: {} }]);
@@ -1258,6 +1275,388 @@ describe("processJob", () => {
     expect(mockGenerateSignedDownloadUrl).not.toHaveBeenCalled();
     expect(mockUploadToYouTube).not.toHaveBeenCalled();
     expect(leftoverVideoDirs()).toEqual([]);
+  });
+
+  it("leaves Transistor audio-only until the show enables video", async () => {
+    const job = makeJob({
+      metadata: {
+        description: "A test episode",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transcript: "already transcribed",
+      },
+      platforms: [
+        {
+          id: "plat-yt",
+          platform: "youtube",
+          status: "completed",
+          externalId: "yt-abc",
+          externalUrl: "https://youtube.com/watch?v=yt-abc",
+        },
+        { id: "plat-tr", platform: "transistor", status: "failed" },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockPrepareTransistorVideoFile).not.toHaveBeenCalled();
+    const upload = mockUploadToTransistor.mock.calls[0][0] as Record<string, unknown>;
+    expect(upload.videoFileUrl).toBeUndefined();
+    expect(upload.placeYoutubeUrlIn).toBeUndefined();
+    expect(upload.youtubeVideoUrl).toBe("https://youtube.com/watch?v=yt-abc");
+  });
+
+  it("sends the video file on the show episode and not on the network copy", async () => {
+    const job = makeJob({
+      metadata: {
+        description: "A test episode",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transcript: "already transcribed",
+      },
+      platforms: [
+        {
+          id: "plat-yt",
+          platform: "youtube",
+          status: "completed",
+          externalId: "yt-abc",
+          externalUrl: "https://youtube.com/watch?v=yt-abc",
+        },
+        { id: "plat-tr", platform: "transistor" },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({
+      transistorVideoEnabled: true,
+      seasonScheme: "none",
+    });
+    mockShowPlatformLinkFindUnique.mockResolvedValue({ url: "555" });
+    mockPrepareTransistorVideoFile.mockResolvedValue({
+      videoFileUrl: "https://storage.example/video.mp4?sig=1",
+      record: {
+        status: "ready",
+        reason: "The .mp4 file is 800 MB, under Transistor's 5 GB API limit.",
+        at: "2026-12-10T00:00:00.000Z",
+        method: "passthrough",
+        bytes: 800_000_000,
+        gcsPath: "uploads/2026/03/video.mp4",
+      },
+    });
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+      videoAttachment: { ok: true },
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockUploadToTransistor).toHaveBeenCalledTimes(2);
+    expect(mockUploadToTransistor).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        wpShowId: 42,
+        videoFileUrl: "https://storage.example/video.mp4?sig=1",
+        placeYoutubeUrlIn: "youtube_url",
+        youtubeVideoUrl: "https://youtube.com/watch?v=yt-abc",
+      })
+    );
+    expect(mockUploadToTransistor).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ wpShowId: 0 })
+    );
+    const networkCall = mockUploadToTransistor.mock.calls[1][0] as Record<string, unknown>;
+    expect(networkCall.videoFileUrl).toBeUndefined();
+    expect(networkCall.placeYoutubeUrlIn).toBeUndefined();
+    expect(mockJobUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          metadata: expect.objectContaining({
+            transistorVideo: expect.objectContaining({ status: "sent" }),
+          }),
+        }),
+      })
+    );
+  });
+
+  it("publishes Transistor audio when the video file cannot be prepared", async () => {
+    const job = makeJob({
+      metadata: {
+        description: "A test episode",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transcript: "already transcribed",
+      },
+      platforms: [
+        {
+          id: "plat-yt",
+          platform: "youtube",
+          status: "completed",
+          externalId: "yt-abc",
+          externalUrl: "https://youtube.com/watch?v=yt-abc",
+        },
+        { id: "plat-tr", platform: "transistor" },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({ transistorVideoEnabled: true });
+    mockPrepareTransistorVideoFile.mockRejectedValue(new Error("ffmpeg missing"));
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.status).toBe("completed");
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    const upload = mockUploadToTransistor.mock.calls[0][0] as Record<string, unknown>;
+    expect(upload.videoFileUrl).toBeUndefined();
+    expect(upload.placeYoutubeUrlIn).toBe("youtube_url");
+    expect(mockJobUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          metadata: expect.objectContaining({
+            transistorVideo: expect.objectContaining({
+              status: "failed",
+              reason: expect.stringContaining("ffmpeg missing"),
+            }),
+          }),
+        }),
+      })
+    );
+  });
+
+  it("records that a YouTube URL source was not sent as video", async () => {
+    const job = makeJob({
+      gcsPath: "uploads/2026/03/audio.mp3",
+      metadata: {
+        description: "A test episode",
+        existingYoutubeUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+        transcript: "already transcribed",
+      },
+      platforms: [{ id: "plat-tr", platform: "transistor" }],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({ transistorVideoEnabled: true });
+    mockPrepareTransistorVideoFile.mockResolvedValue({
+      record: {
+        status: "skipped",
+        reason: "No producer video file is available. A YouTube or Vimeo link is stored as audio only, so this episode was sent as audio.",
+        at: "2026-12-10T00:00:00.000Z",
+      },
+    });
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockPrepareTransistorVideoFile).toHaveBeenCalledWith(
+      expect.objectContaining({ urlOnlySource: true, gcsPath: null })
+    );
+    const upload = mockUploadToTransistor.mock.calls[0][0] as Record<string, unknown>;
+    expect(upload.videoFileUrl).toBeUndefined();
+    expect(upload.placeYoutubeUrlIn).toBe("youtube_url");
+    expect(mockJobUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          metadata: expect.objectContaining({
+            transistorVideo: expect.objectContaining({ status: "skipped" }),
+          }),
+        }),
+      })
+    );
+  });
+
+  it("keeps a premium episode on the private show and does not send video", async () => {
+    const job = makeJob({
+      isPremium: true,
+      metadata: {
+        description: "A test episode",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transcript: "already transcribed",
+      },
+      platforms: [
+        {
+          id: "plat-yt",
+          platform: "youtube",
+          status: "completed",
+          externalId: "yt-abc",
+          externalUrl: "https://youtube.com/watch?v=yt-abc",
+        },
+        { id: "plat-tr", platform: "transistor" },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({
+      transistorVideoEnabled: true,
+      transistorPrivateShowId: "private-9",
+      seasonScheme: "none",
+    });
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockPrepareTransistorVideoFile).not.toHaveBeenCalled();
+    expect(mockUploadToTransistor).toHaveBeenCalledTimes(1);
+    expect(mockUploadToTransistor).toHaveBeenCalledWith(
+      expect.objectContaining({ transistorShowIdOverride: "private-9" })
+    );
+    const upload = mockUploadToTransistor.mock.calls[0][0] as Record<string, unknown>;
+    expect(upload.videoFileUrl).toBeUndefined();
+    expect(upload.placeYoutubeUrlIn).toBeUndefined();
+    expect(mockJobUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          metadata: expect.objectContaining({
+            transistorVideo: expect.objectContaining({
+              status: "skipped",
+              reason: expect.stringContaining("private"),
+            }),
+          }),
+        }),
+      })
+    );
+  });
+
+  it("publishes audio before a re-encode and attaches the file to that episode", async () => {
+    const job = makeJob({
+      metadata: {
+        description: "A test episode",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transcript: "already transcribed",
+      },
+      platforms: [
+        {
+          id: "plat-yt",
+          platform: "youtube",
+          status: "completed",
+          externalId: "yt-abc",
+          externalUrl: "https://youtube.com/watch?v=yt-abc",
+        },
+        { id: "plat-tr", platform: "transistor" },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({ transistorVideoEnabled: true });
+    mockPrepareTransistorVideoFile
+      .mockResolvedValueOnce({
+        encodeDeferred: true,
+        record: {
+          status: "pending",
+          reason: "Re-encoding to an H.264 1080p AAC MP4 under 5 GB.",
+          at: "2026-12-10T00:00:00.000Z",
+          method: "encode",
+        },
+      })
+      .mockResolvedValueOnce({
+        videoFileUrl: "https://storage.example/encoded.mp4?sig=1",
+        record: {
+          status: "ready",
+          reason: "Re-encoded to a 2.0 GB H.264 MP4 for Transistor.",
+          at: "2026-12-10T01:00:00.000Z",
+          method: "encode",
+        },
+      });
+    mockUploadToTransistor.mockResolvedValue({
+      episodeId: "ep-1",
+      episodeUrl: "https://share.transistor.fm/s/ep-1",
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockUploadToTransistor).toHaveBeenCalledTimes(1);
+    const upload = mockUploadToTransistor.mock.calls[0][0] as Record<string, unknown>;
+    expect(upload.videoFileUrl).toBeUndefined();
+    expect(upload.placeYoutubeUrlIn).toBe("youtube_url");
+    expect(mockPrepareTransistorVideoFile.mock.calls[0][0]).toMatchObject({ deferEncode: true });
+    expect(mockAttachTransistorEpisodeVideo).toHaveBeenCalledWith({
+      wpShowId: 42,
+      episodeId: "ep-1",
+      videoFileUrl: "https://storage.example/encoded.mp4?sig=1",
+    });
+    const uploadOrder = mockUploadToTransistor.mock.invocationCallOrder[0];
+    const attachOrder = mockAttachTransistorEpisodeVideo.mock.invocationCallOrder[0];
+    expect(uploadOrder).toBeLessThan(attachOrder);
+  });
+
+  it("reattaches video to the existing episode instead of creating another", async () => {
+    const job = makeJob({
+      metadata: {
+        description: "A test episode",
+        transcript: "already transcribed",
+        gcsAudioPath: "uploads/2026/03/video.mp3",
+        transistorVideo: {
+          status: "failed",
+          reason: "The video file was not attached: timeout",
+          at: "2026-12-10T00:00:00.000Z",
+        },
+      },
+      platforms: [
+        {
+          id: "plat-tr",
+          platform: "transistor",
+          status: "completed",
+          externalId: "ep-9",
+          externalUrl: "https://share.transistor.fm/s/ep-9",
+        },
+      ],
+    });
+    mockFindUnique.mockResolvedValue(job);
+    mockShowMetadataFindUnique.mockResolvedValue({ transistorVideoEnabled: true });
+    mockPrepareTransistorVideoFile.mockResolvedValue({
+      videoFileUrl: "https://storage.example/video.mp4?sig=2",
+      record: {
+        status: "ready",
+        reason: "ready",
+        at: "2026-12-10T00:00:00.000Z",
+        method: "passthrough",
+      },
+    });
+
+    const result = await processJob("job-1");
+
+    expect(result.platformResults.find((r) => r.platform === "transistor")?.status).toBe(
+      "completed"
+    );
+    expect(mockUploadToTransistor).not.toHaveBeenCalled();
+    expect(mockAttachTransistorEpisodeVideo).toHaveBeenCalledWith({
+      wpShowId: 42,
+      episodeId: "ep-9",
+      videoFileUrl: "https://storage.example/video.mp4?sig=2",
+    });
+    expect(mockJobUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          metadata: expect.objectContaining({
+            transistorVideo: expect.objectContaining({ status: "sent" }),
+          }),
+        }),
+      })
+    );
   });
 
   it("reads a mounted video for YouTube and does not download it", async () => {

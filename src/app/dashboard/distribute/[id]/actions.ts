@@ -296,6 +296,83 @@ export async function retryWebsiteAsOg(
   return { success: true, message: "Retrying as The OG..." };
 }
 
+/**
+ * Send the video file again to the Transistor episode this job already
+ * created. Does not reset the Transistor row, so the audio episode is not
+ * created a second time.
+ */
+export async function retryTransistorVideo(
+  _prevState: FormState,
+  formData: FormData
+): Promise<FormState> {
+  const session = await auth();
+  if (!session?.user) {
+    redirect("/login");
+  }
+
+  const jobId = formData.get("job_id") as string | null;
+  if (!jobId) {
+    return { success: false, message: "Missing job." };
+  }
+
+  const job = await db.distributionJob.findUnique({
+    where: { id: jobId },
+    select: {
+      id: true,
+      userId: true,
+      status: true,
+      metadata: true,
+      platforms: { select: { platform: true, status: true, externalId: true } },
+    },
+  });
+  if (!job) {
+    return { success: false, message: "Job not found." };
+  }
+  if (job.userId !== session.user.id && session.user.role !== "admin") {
+    return { success: false, message: "You do not have access to this job." };
+  }
+  if (job.status === "processing") {
+    return { success: false, message: "This job is already running." };
+  }
+
+  const metadata = job.metadata as Record<string, unknown>;
+  const video = metadata.transistorVideo;
+  const videoStatus =
+    video && typeof video === "object" && !Array.isArray(video)
+      ? (video as { status?: unknown }).status
+      : null;
+  if (videoStatus !== "failed" && videoStatus !== "pending" && videoStatus !== "ready") {
+    return { success: false, message: "This episode has no Transistor video to retry." };
+  }
+
+  const transistor = job.platforms.find((platform) => platform.platform === "transistor");
+  if (!transistor || transistor.status !== "completed" || !transistor.externalId) {
+    return {
+      success: false,
+      message: "Transistor audio has to finish before the video can be sent again.",
+    };
+  }
+
+  const parentClaim = await db.distributionJob.updateMany({
+    where: { id: job.id, status: { not: "processing" } },
+    data: { status: "pending" },
+  });
+  if (parentClaim.count === 0) {
+    return { success: false, message: "This job is already running." };
+  }
+
+  const started = await startDistributionProcessing(job.id);
+  if (!started.ok) {
+    return { success: false, message: started.message };
+  }
+
+  revalidatePath(`/dashboard/distribute/${job.id}`);
+  return {
+    success: true,
+    message: "Sending the video to the existing Transistor episode...",
+  };
+}
+
 async function showCanPublishOg(wpShowId: number): Promise<boolean> {
   if (wpShowId === OG_WP_SHOW_ID) return true;
   try {
