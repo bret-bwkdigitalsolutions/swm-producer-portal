@@ -310,6 +310,37 @@ export async function updateShowPremium(
   }
 }
 
+export async function updateShowTransistorVideo(
+  _prevState: FormState,
+  formData: FormData
+): Promise<FormState> {
+  const session = await auth();
+  if (!session?.user || session.user.role !== "admin") {
+    return { success: false, message: "Unauthorized." };
+  }
+
+  const wpShowId = parseInt(formData.get("wpShowId") as string, 10);
+  const transistorVideoEnabled = formData.get("transistorVideoEnabled") === "true";
+
+  if (isNaN(wpShowId) || wpShowId <= 0) {
+    return { success: false, message: "Invalid show." };
+  }
+
+  try {
+    await db.showMetadata.upsert({
+      where: { wpShowId },
+      create: { wpShowId, hosts: "", transistorVideoEnabled },
+      update: { transistorVideoEnabled },
+    });
+
+    revalidatePath("/admin/shows");
+    return { success: true, message: "Transistor video setting saved." };
+  } catch (error) {
+    console.error("Failed to update Transistor video setting:", error);
+    return { success: false, message: "Failed to save Transistor video setting." };
+  }
+}
+
 export async function refreshShowCache(): Promise<FormState> {
   const session = await auth();
   if (!session?.user || session.user.role !== "admin") {

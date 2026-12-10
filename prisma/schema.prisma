@@ -234,6 +234,11 @@ model ShowMetadata {
   currentSeason     Int?
   premiumEnabled    Boolean @default(false)
   transistorPrivateShowId String?
+  // Public episodes with a producer video file are also sent to this show's
+  // Transistor podcast as video. Off until an admin turns it on. Does not
+  // change Transistor itself. Premium, private, and OG episodes stay
+  // audio-only, and the network cross-post never receives the video.
+  transistorVideoEnabled Boolean @default(false)
 
   @@map("show_metadata")
 }

@@ -11,6 +11,7 @@ import { ShowLanguageEditor } from "./show-language-editor";
 import { ShowSeasonSchemeEditor } from "./show-season-scheme-editor";
 import { ShowStyleGuide } from "./show-style-guide";
 import { ShowPremiumEditor } from "./show-premium-editor";
+import { ShowTransistorVideoEditor } from "./show-transistor-video-editor";
 import Link from "next/link";
 import { ArrowRightLeftIcon } from "lucide-react";
 
@@ -156,6 +157,10 @@ export default async function AdminShowsPage() {
                     wpShowId={show.id}
                     premiumEnabled={showMeta?.premiumEnabled ?? false}
                     transistorPrivateShowId={showMeta?.transistorPrivateShowId ?? null}
+                  />
+                  <ShowTransistorVideoEditor
+                    wpShowId={show.id}
+                    transistorVideoEnabled={showMeta?.transistorVideoEnabled ?? false}
                   />
                   <ShowStyleGuide
                     wpShowId={show.id}
