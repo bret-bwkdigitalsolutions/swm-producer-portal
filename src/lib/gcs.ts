@@ -162,6 +162,27 @@ export async function uploadBuffer(
  *
  * This is a metadata check, not a media download, so it does not add egress.
  */
+/**
+ * Object size in bytes, from GCS metadata. Null when the object is missing
+ * or the size cannot be read. This is a metadata call, not a download.
+ */
+export async function getGcsObjectSize(
+  gcsPath: string,
+  bucketName?: string
+): Promise<number | null> {
+  const storage = getStorage();
+  const resolved = bucketName?.trim() || (await defaultReadBucket(gcsPath));
+  try {
+    const [metadata] = await storage.bucket(resolved).file(gcsPath).getMetadata();
+    const size = Number(metadata.size);
+    return Number.isFinite(size) ? size : null;
+  } catch (error) {
+    const code = (error as { code?: number }).code;
+    if (code === 404) return null;
+    throw error;
+  }
+}
+
 export async function gcsObjectExists(
   gcsPath: string,
   bucketName?: string

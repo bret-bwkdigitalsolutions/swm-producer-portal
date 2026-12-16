@@ -4,6 +4,7 @@ import { render, screen } from "@testing-library/react";
 vi.mock("@/app/dashboard/distribute/[id]/actions", () => ({
   updateAiSuggestion: vi.fn(),
   retryPlatform: vi.fn(),
+  retryTransistorVideo: vi.fn(),
   retryWebsiteAsOg: vi.fn(),
   deleteJob: vi.fn(),
 }));
@@ -203,5 +204,38 @@ describe("JobDetailView live-stream replacement", () => {
       />
     );
     expect(screen.queryByText(/Replaces live stream post/)).not.toBeInTheDocument();
+  });
+
+  it("shows that Transistor video was not sent and can be retried on the same episode", () => {
+    render(
+      <JobDetailView
+        job={{
+          ...job,
+          metadata: {
+            description: "Archived cut.",
+            transistorVideo: {
+              status: "failed",
+              reason: "The video file was not attached: timeout",
+              at: "2026-12-10T00:00:00.000Z",
+            },
+          },
+          platforms: [
+            {
+              id: "plat-tr",
+              platform: "transistor",
+              status: "completed",
+              error: null,
+              externalId: "ep-9",
+              externalUrl: "https://share.transistor.fm/s/ep-9",
+              completedAt: "2026-05-20T20:00:00-05:00",
+            },
+          ],
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Video was not sent/)).toBeInTheDocument();
+    expect(screen.getByText(/same Transistor episode/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry video" })).toBeEnabled();
   });
 });

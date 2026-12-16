@@ -4,7 +4,18 @@ import { generateAiSuggestions } from "./ai-processor";
 import { derivedGcsAudioPath, extractAudio } from "./audio-extractor";
 import { transcribeAudio, formatTranscriptForAI, formatTranscriptForDisplay, formatTranscriptAsVtt } from "@/lib/transcription";
 import { uploadToYouTube, addToPlaylist, setThumbnail } from "@/lib/platforms/youtube";
-import { setTransistorEpisodeWebsite, uploadToTransistor } from "@/lib/platforms/transistor";
+import {
+  attachTransistorEpisodeVideo,
+  setTransistorEpisodeWebsite,
+  uploadToTransistor,
+} from "@/lib/platforms/transistor";
+import {
+  finalizeTransistorVideoRecord,
+  shouldRetryTransistorVideo,
+  transistorVideoRecord,
+  type TransistorVideoRecord,
+} from "@/lib/platforms/transistor-video";
+import { prepareTransistorVideoFile } from "@/lib/jobs/transistor-video-file";
 import { publishToWordPress } from "@/lib/platforms/wordpress";
 import { publishOgEpisode } from "@/lib/platforms/wordpress-og";
 import { isOgDistribution } from "@/lib/og-episode";
@@ -352,6 +363,13 @@ async function processJobInner(
     ? extractYoutubeVideoId(youtubeUrl)
     : null;
 
+  // The job timeout reads these in-memory rows, not a fresh database read.
+  // A platform left as "queued" here is marked failed even after its row
+  // was saved as completed.
+  const sealPlatformCompleted = (platform: { status: string }) => {
+    platform.status = "completed";
+  };
+
   // The video file must outlive audio extraction so the YouTube upload can
   // reuse it. Cleanup is the finally at the end of this try.
   try {
@@ -598,6 +616,7 @@ async function processJobInner(
         completedAt: new Date(),
       },
     });
+    sealPlatformCompleted(youtubePlatform);
     platformResults.push({ platform: "youtube", status: "completed" });
   } else if (youtubePlatform) {
     await db.distributionJobPlatform.update({
@@ -652,6 +671,7 @@ async function processJobInner(
           completedAt: new Date(),
         },
       });
+      sealPlatformCompleted(youtubePlatform);
 
       // Set custom thumbnail if one was uploaded
       const thumbnailGcsPath = updatedMetadata.thumbnailGcsPath as string | undefined;
@@ -804,6 +824,80 @@ async function processJobInner(
       transistorWebsiteTargets.push({ episodeId, credentialWpShowId });
     }
   };
+  const crossPostNetworkTransistor = async (audioPath: string) => {
+    if (isPremium || ogEpisode) return;
+    if (typeof updatedMetadata.networkTransistorEpisodeId === "string") return;
+    try {
+      const showOverride = await db.platformCredential.findUnique({
+        where: { wpShowId_platform: { wpShowId: job.wpShowId, platform: "transistor" } },
+      });
+      // A show-specific key means this show is not on the Sunset Lounge
+      // network feed.
+      if (showOverride) return;
+
+      const networkTransistorShow = await db.showPlatformLink.findUnique({
+        where: { wpShowId_platform: { wpShowId: 0, platform: "transistor_show" } },
+      });
+      if (!networkTransistorShow?.url) return;
+
+      console.log(
+        `[processor] Cross-posting to network Transistor feed: ${networkTransistorShow.url}`
+      );
+      // Sunset Lounge (the network feed) is not Clubhouse or Signal 51,
+      // so the season must be cleared on the cross-post regardless of
+      // what the source show's metadata had set.
+      // The network copy stays audio-only. Video goes to the show episode.
+      const networkResult = await uploadToTransistor({
+        wpShowId: 0,
+        title: job.title,
+        description: (updatedMetadata.description as string) ?? "",
+        seasonNumber: undefined,
+        episodeNumber: (updatedMetadata.episodeNumber as number) ?? undefined,
+        gcsAudioPath: audioPath,
+        chapters: (updatedMetadata.chapters as string) ?? undefined,
+        tags: (updatedMetadata.tags as string[]) ?? undefined,
+        thumbnailGcsPath: (updatedMetadata.thumbnailGcsPath as string) ?? undefined,
+        author: showHosts,
+        transcript: transcript ?? (updatedMetadata.transcript as string) ?? undefined,
+        youtubeVideoUrl: youtubeUrl ?? undefined,
+        explicit: (updatedMetadata.explicit as boolean) ?? undefined,
+        isDraft: (updatedMetadata.isDraft as boolean) ?? false,
+        scheduledAt: (updatedMetadata.scheduleMode as string) === "schedule"
+          ? (updatedMetadata.scheduledAt as string) ?? undefined
+          : undefined,
+        onProgress: (uploaded, total) =>
+          beatUpload({
+            networkTransistorUploadBytes: uploaded,
+            networkTransistorUploadTotal: total,
+          }),
+      });
+      rememberTransistorEpisode(networkResult.episodeId, 0);
+      updatedMetadata.networkTransistorEpisodeId = networkResult.episodeId;
+      await mergeJobMetadata(job.id, {
+        networkTransistorEpisodeId: networkResult.episodeId,
+      }).catch((error) => {
+        console.error(
+          "[processor] Could not record network Transistor episode id:",
+          error
+        );
+      });
+      console.log("[processor] Network Transistor cross-post succeeded");
+    } catch (networkErr) {
+      console.error("[processor] Network Transistor cross-post failed:", networkErr);
+    }
+  };
+
+  // Re-encode and attach run after the network cross-post and the website
+  // post. A multi-hour ffmpeg run must not sit in front of either, and a
+  // timeout during it must not be the reason the cross-post never happens.
+  let pendingTransistorVideo: {
+    episodeId: string;
+    gcsPath: string | null;
+    bucket?: string;
+    fusePath: string | null;
+    urlOnlySource: boolean;
+  } | null = null;
+
   const applyTransistorWebsiteLinks = async (websiteUrl: string) => {
     for (const target of transistorWebsiteTargets) {
       try {
@@ -846,6 +940,20 @@ async function processJobInner(
     if (typeof networkEpisodeId === "string") {
       rememberTransistorEpisode(networkEpisodeId, 0);
     }
+    if (
+      shouldRetryTransistorVideo(updatedMetadata) &&
+      transistorPlatform.externalId &&
+      !isPremium &&
+      !ogEpisode
+    ) {
+      pendingTransistorVideo = {
+        episodeId: transistorPlatform.externalId,
+        gcsPath: sourceUrl ? null : effectiveGcsPath,
+        bucket: located.bucket,
+        fusePath: sourceUrl ? null : located.fusePath,
+        urlOnlySource: Boolean(sourceUrl),
+      };
+    }
   } else if (
     transistorPlatform &&
     !platformResults.some(
@@ -881,6 +989,58 @@ async function processJobInner(
         );
       }
 
+      const videoEnabled = transistorShowMeta?.transistorVideoEnabled === true;
+      let videoFileUrl: string | undefined;
+      let videoRecord: TransistorVideoRecord | null = null;
+      // A re-encode can take hours. It runs after the audio episode is
+      // published so a timeout cannot stop the audio from going out.
+      let deferredEncode: TransistorVideoRecord | null = null;
+      const videoFileInput = {
+        gcsPath: sourceUrl ? null : effectiveGcsPath,
+        bucket: located.bucket,
+        fusePath: sourceUrl ? null : located.fusePath,
+        urlOnlySource: Boolean(sourceUrl),
+        canEncode: isVideoWorker(),
+      };
+      if (videoEnabled && isPremium) {
+        videoRecord = transistorVideoRecord({
+          status: "skipped",
+          reason:
+            "Premium episodes use the private Transistor show. Transistor video is not available for private or unlisted podcasts, so this episode was sent as audio.",
+        });
+      } else if (videoEnabled) {
+        try {
+          const prepared = await prepareTransistorVideoFile({
+            ...videoFileInput,
+            deferEncode: true,
+            onAttempt: async (info) => {
+              await rememberTransistorVideo(
+                job.id,
+                updatedMetadata,
+                transistorVideoRecord({
+                  status: "pending",
+                  reason: info.reason,
+                  method: info.method,
+                })
+              );
+            },
+          });
+          if (prepared.encodeDeferred) {
+            deferredEncode = prepared.record;
+          } else {
+            videoRecord = prepared.record;
+            videoFileUrl = prepared.videoFileUrl;
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Video preparation failed";
+          console.error(`[processor] Transistor video preparation failed: ${message}`);
+          videoRecord = transistorVideoRecord({
+            status: "failed",
+            reason: `The video file was not sent: ${message}`,
+          });
+        }
+      }
+
       const result = await uploadToTransistor({
         wpShowId: job.wpShowId,
         title: job.title,
@@ -894,6 +1054,12 @@ async function processJobInner(
         author: showHosts,
         transcript: transcript ?? (updatedMetadata.transcript as string) ?? undefined,
         youtubeVideoUrl: youtubeUrl ?? undefined,
+        // Video-enabled public shows use the embed field. The flag stays off
+        // until an admin turns it on, so every other episode keeps video_url.
+        ...(videoEnabled && !isPremium
+          ? { placeYoutubeUrlIn: "youtube_url" as const }
+          : {}),
+        ...(videoFileUrl ? { videoFileUrl } : {}),
         explicit: (updatedMetadata.explicit as boolean) ?? undefined,
         isDraft: (updatedMetadata.isDraft as boolean) ?? false,
         scheduledAt: (updatedMetadata.scheduleMode as string) === "schedule"
@@ -904,6 +1070,36 @@ async function processJobInner(
           beatUpload({ transistorUploadBytes: uploaded, transistorUploadTotal: total }),
       });
 
+      if (videoRecord) {
+        await rememberTransistorVideo(
+          job.id,
+          updatedMetadata,
+          finalizeTransistorVideoRecord(
+            videoRecord,
+            result.videoAttachment,
+            new Date().toISOString()
+          )
+        );
+      }
+
+      if (deferredEncode) {
+        // The audio episode exists. Record it as completed before the
+        // cross-post and the website post, and before the encode, so a
+        // timeout cannot mark this platform failed and cause a second
+        // episode on retry.
+        sealPlatformCompleted(transistorPlatform);
+        transistorPlatform.externalId = result.episodeId;
+        transistorPlatform.externalUrl = result.episodeUrl;
+        await rememberTransistorVideo(job.id, updatedMetadata, deferredEncode);
+        pendingTransistorVideo = {
+          episodeId: result.episodeId,
+          gcsPath: videoFileInput.gcsPath,
+          bucket: videoFileInput.bucket,
+          fusePath: videoFileInput.fusePath,
+          urlOnlySource: videoFileInput.urlOnlySource,
+        };
+      }
+
       await db.distributionJobPlatform.update({
         where: { id: transistorPlatform.id },
         data: {
@@ -913,74 +1109,14 @@ async function processJobInner(
           completedAt: new Date(),
         },
       });
+      sealPlatformCompleted(transistorPlatform);
 
       platformResults.push({ platform: "transistor", status: "completed" });
       rememberTransistorEpisode(result.episodeId, job.wpShowId);
 
-      // Also publish to the network Transistor feed if this show is part of
-      // the Sunset Lounge network (any show that uses the network default
-      // Transistor credentials — i.e. doesn't have its own override).
-      // Premium content is excluded — it should only go to the private show feed.
-      if (!isPremium) {
-        try {
-          const showOverride = await db.platformCredential.findUnique({
-            where: { wpShowId_platform: { wpShowId: job.wpShowId, platform: "transistor" } },
-          });
-
-          // If no show-specific override exists, this show uses the network default
-          // and should also be cross-posted to the network feed
-          if (!showOverride) {
-            const networkTransistorShow = await db.showPlatformLink.findUnique({
-              where: { wpShowId_platform: { wpShowId: 0, platform: "transistor_show" } },
-            });
-
-            if (networkTransistorShow?.url) {
-              console.log(
-                `[processor] Cross-posting to network Transistor feed: ${networkTransistorShow.url}`
-              );
-              // Sunset Lounge (the network feed) is not Clubhouse or Signal 51,
-              // so the season must be cleared on the cross-post regardless of
-              // what the source show's metadata had set.
-              const networkResult = await uploadToTransistor({
-                wpShowId: 0, // Use network credentials
-                title: job.title,
-                description: (updatedMetadata.description as string) ?? "",
-                seasonNumber: undefined,
-                episodeNumber: (updatedMetadata.episodeNumber as number) ?? undefined,
-                gcsAudioPath: gcsAudioPath!,
-                chapters: (updatedMetadata.chapters as string) ?? undefined,
-                tags: (updatedMetadata.tags as string[]) ?? undefined,
-                thumbnailGcsPath: (updatedMetadata.thumbnailGcsPath as string) ?? undefined,
-                author: showHosts,
-                transcript: transcript ?? (updatedMetadata.transcript as string) ?? undefined,
-                youtubeVideoUrl: youtubeUrl ?? undefined,
-                explicit: (updatedMetadata.explicit as boolean) ?? undefined,
-                isDraft: (updatedMetadata.isDraft as boolean) ?? false,
-                scheduledAt: (updatedMetadata.scheduleMode as string) === "schedule"
-                  ? (updatedMetadata.scheduledAt as string) ?? undefined
-                  : undefined,
-                onProgress: (uploaded, total) =>
-                  beatUpload({
-                    networkTransistorUploadBytes: uploaded,
-                    networkTransistorUploadTotal: total,
-                  }),
-              });
-              rememberTransistorEpisode(networkResult.episodeId, 0);
-              await mergeJobMetadata(job.id, {
-                networkTransistorEpisodeId: networkResult.episodeId,
-              }).catch((error) => {
-                console.error(
-                  "[processor] Could not record network Transistor episode id:",
-                  error
-                );
-              });
-              console.log("[processor] Network Transistor cross-post succeeded");
-            }
-          }
-        } catch (networkErr) {
-          // Non-fatal: log but don't fail the job
-          console.error("[processor] Network Transistor cross-post failed:", networkErr);
-        }
+      // Sunset Lounge network copy. Audio only, and before any re-encode.
+      if (gcsAudioPath) {
+        await crossPostNetworkTransistor(gcsAudioPath);
       }
     } catch (error) {
       const errMsg =
@@ -1195,6 +1331,7 @@ async function processJobInner(
           completedAt: new Date(),
         },
       });
+      sealPlatformCompleted(websitePlatform);
 
       platformResults.push({ platform: "website", status: "completed" });
     } catch (error) {
@@ -1226,6 +1363,19 @@ async function processJobInner(
         error: `Platform "${p.platform}" is not yet supported.`,
       });
     }
+  }
+
+  if (pendingTransistorVideo) {
+    await retryTransistorVideoAttachment({
+      jobId: job.id,
+      wpShowId: job.wpShowId,
+      episodeId: pendingTransistorVideo.episodeId,
+      metadata: updatedMetadata,
+      gcsPath: pendingTransistorVideo.gcsPath,
+      bucket: pendingTransistorVideo.bucket,
+      fusePath: pendingTransistorVideo.fusePath,
+      urlOnlySource: pendingTransistorVideo.urlOnlySource,
+    });
   }
 
   // --- Determine final job status ---
@@ -1465,4 +1615,74 @@ async function maybeNotifyTierFailure(
     issues,
     jobUrl: `${baseUrl}/dashboard/distribute/${jobId}`,
   });
+}
+
+async function rememberTransistorVideo(
+  jobId: string,
+  metadata: Record<string, unknown>,
+  record: TransistorVideoRecord
+): Promise<void> {
+  metadata.transistorVideo = record;
+  await mergeJobMetadata(jobId, { transistorVideo: record }).catch((error) => {
+    console.error("[processor] Could not record Transistor video status:", error);
+  });
+}
+
+/**
+ * A previous run published the audio episode and recorded a video failure.
+ * Patch the same episode. Do not create another one, and do not touch the
+ * network cross-post.
+ */
+async function retryTransistorVideoAttachment(input: {
+  jobId: string;
+  wpShowId: number;
+  episodeId: string;
+  metadata: Record<string, unknown>;
+  gcsPath: string | null;
+  bucket?: string;
+  fusePath: string | null;
+  urlOnlySource: boolean;
+}): Promise<void> {
+  const showMeta = await db.showMetadata.findUnique({
+    where: { wpShowId: input.wpShowId },
+    select: { transistorVideoEnabled: true },
+  });
+  if (!showMeta?.transistorVideoEnabled) return;
+
+  try {
+    const prepared = await prepareTransistorVideoFile({
+      gcsPath: input.gcsPath,
+      bucket: input.bucket,
+      fusePath: input.fusePath,
+      urlOnlySource: input.urlOnlySource,
+      canEncode: isVideoWorker(),
+    });
+    if (!prepared.videoFileUrl || prepared.record.status !== "ready") {
+      await rememberTransistorVideo(input.jobId, input.metadata, prepared.record);
+      return;
+    }
+    await attachTransistorEpisodeVideo({
+      wpShowId: input.wpShowId,
+      episodeId: input.episodeId,
+      videoFileUrl: prepared.videoFileUrl,
+    });
+    await rememberTransistorVideo(
+      input.jobId,
+      input.metadata,
+      finalizeTransistorVideoRecord(prepared.record, { ok: true }, new Date().toISOString())
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Transistor video attach failed";
+    console.error(
+      `[processor] Transistor video retry failed for episode ${input.episodeId}: ${message}`
+    );
+    await rememberTransistorVideo(
+      input.jobId,
+      input.metadata,
+      transistorVideoRecord({
+        status: "failed",
+        reason: `The video file was not attached: ${message}`,
+      })
+    );
+  }
 }
