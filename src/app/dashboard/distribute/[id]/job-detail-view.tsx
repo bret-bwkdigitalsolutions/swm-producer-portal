@@ -1,7 +1,13 @@
 "use client";
 
 import { useActionState, useState, useEffect, useCallback } from "react";
-import { updateAiSuggestion, retryPlatform, retryWebsiteAsOg, deleteJob } from "./actions";
+import {
+  updateAiSuggestion,
+  retryPlatform,
+  retryTransistorVideo,
+  retryWebsiteAsOg,
+  deleteJob,
+} from "./actions";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,6 +26,10 @@ import {
   readSupersedesLivePostId,
 } from "@/lib/live-stream-note";
 import { extractYoutubeVideoId, youtubeWatchUrl } from "@/lib/youtube-url";
+import {
+  shouldRetryTransistorVideo,
+  transistorVideoStatusNote,
+} from "@/lib/platforms/transistor-video";
 import {
   ArrowLeftIcon,
   CheckIcon,
@@ -125,13 +135,19 @@ function PlatformStatusRow({
   note,
   canRetryAsOg,
   isOg = false,
+  transistorVideoRetry = null,
 }: {
   platform: Platform;
   note?: string | null;
   canRetryAsOg?: boolean;
   isOg?: boolean;
+  transistorVideoRetry?: { jobId: string } | null;
 }) {
   const [retryState, retryAction, isRetrying] = useActionState(retryPlatform, {});
+  const [videoRetryState, videoRetryAction, isVideoRetrying] = useActionState(
+    retryTransistorVideo,
+    {}
+  );
   const [ogState, ogAction, isOgRetrying] = useActionState(retryWebsiteAsOg, {});
 
   const showOgRetry =
@@ -162,6 +178,11 @@ function PlatformStatusRow({
               {ogState.message}
             </p>
           )}
+          {videoRetryState.message && (
+            <p className={`text-xs ${videoRetryState.success ? "text-green-700" : "text-destructive"}`}>
+              {videoRetryState.message}
+            </p>
+          )}
           {platform.completedAt && (
             <p className="text-xs text-muted-foreground">
               Completed{" "}
@@ -190,6 +211,20 @@ function PlatformStatusRow({
           >
             <ExternalLinkIcon className="size-4" />
           </a>
+        )}
+
+        {transistorVideoRetry && (
+          <form action={videoRetryAction}>
+            <input type="hidden" name="job_id" value={transistorVideoRetry.jobId} />
+            <Button type="submit" variant="outline" size="sm" disabled={isVideoRetrying}>
+              {isVideoRetrying ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCwIcon className="size-3.5" />
+              )}
+              Retry video
+            </Button>
+          </form>
         )}
 
         {platform.status === "failed" && retryApplies && !showOgRetry && (
@@ -585,8 +620,17 @@ export function JobDetailView({ job }: { job: SerializedJob }) {
               platform={platform}
               canRetryAsOg={job.canRetryAsOg}
               isOg={job.isOg}
+              transistorVideoRetry={
+                platform.platform === "transistor" &&
+                job.status !== "processing" &&
+                shouldRetryTransistorVideo(job.metadata)
+                  ? { jobId: job.id }
+                  : null
+              }
               note={
-                platform.platform === "website" && supersedeDropped
+                platform.platform === "transistor"
+                  ? transistorVideoStatusNote(job.metadata)
+                  : platform.platform === "website" && supersedeDropped
                   ? "WordPress did not keep the live-stream replacement."
                   : platform.platform === "website" &&
                       supersedesLivePostId != null
